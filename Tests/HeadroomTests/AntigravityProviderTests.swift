@@ -143,4 +143,164 @@ final class AntigravityProviderTests: XCTestCase {
             XCTAssertFalse(roots.isEmpty)
         }
     }
+
+    // MARK: - CLI (`agy usage --json`) Tests
+
+    func testParseCLIUsageValidSnakeCaseJSON() {
+        let cliJSON = """
+        {
+          "command": {
+            "data": {
+              "groups": [
+                {
+                  "name": "Third-Party Models",
+                  "buckets": [
+                    {
+                      "id": "third-party-5h",
+                      "remaining_fraction": 0.20,
+                      "reset_time": "2026-12-26T22:00:00Z"
+                    }
+                  ]
+                },
+                {
+                  "display_name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-5h",
+                      "display_name": "5-Hour Limit",
+                      "remaining_fraction": 0.65,
+                      "reset_time": "2026-12-26T21:00:00Z"
+                    },
+                    {
+                      "id": "gemini-weekly",
+                      "display_name": "Weekly Limit",
+                      "remaining_fraction": 0.90,
+                      "reset_time": "2027-01-02T16:00:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let readings = AntigravityProvider.parseCLIUsage(data: cliJSON)
+        XCTAssertNotNil(readings)
+        guard let readings else { return }
+
+        XCTAssertEqual(readings[.short]?.percentRemaining ?? -1, 65.0, accuracy: 0.01)
+        XCTAssertEqual(readings[.short]?.percentUsed ?? -1, 35.0, accuracy: 0.01)
+        XCTAssertTrue(readings[.short]?.isExact ?? false)
+        XCTAssertNotNil(readings[.short]?.resetsAt)
+
+        XCTAssertEqual(readings[.long]?.percentRemaining ?? -1, 90.0, accuracy: 0.01)
+        XCTAssertEqual(readings[.long]?.percentUsed ?? -1, 10.0, accuracy: 0.01)
+        XCTAssertTrue(readings[.long]?.isExact ?? false)
+        XCTAssertNotNil(readings[.long]?.resetsAt)
+    }
+
+    func testParseCLIUsageTreatsEpochSentinelAsNilResetTime() {
+        let cliJSON = """
+        {
+          "command": {
+            "data": {
+              "groups": [
+                {
+                  "display_name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "remaining_fraction": 1.0,
+                      "reset_time": "1970-01-01T00:00:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let readings = AntigravityProvider.parseCLIUsage(data: cliJSON)
+        XCTAssertNotNil(readings)
+        XCTAssertEqual(readings?[.long]?.percentRemaining ?? -1, 100.0, accuracy: 0.01)
+        XCTAssertNil(readings?[.long]?.resetsAt)
+    }
+
+    func testParseCLIUsageEmptyOrMalformed() {
+        XCTAssertNil(AntigravityProvider.parseCLIUsage(data: Data("{}".utf8)))
+        XCTAssertNil(AntigravityProvider.parseCLIUsage(data: Data("not json".utf8)))
+        XCTAssertNil(AntigravityProvider.parseCLIUsage(data: Data(#"{"command":{"data":{"groups":[]}}}"#.utf8)))
+    }
+
+    func testSnapshotUsesCustomCLIProbe() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cliJSON = """
+        {
+          "command": {
+            "data": {
+              "groups": [
+                {
+                  "display_name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-5h",
+                      "remaining_fraction": 0.40,
+                      "reset_time": "2026-12-26T21:00:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """.data(using: .utf8)!
+
+        let provider = AntigravityProvider()
+        provider.customHome = tempDir
+        provider.customInstall = .installed(tempDir)
+        provider.customCLIProbe = { cliJSON }
+
+        let snap = try provider.snapshot()
+        XCTAssertEqual(snap.provider, .antigravity)
+        XCTAssertEqual(snap.planLabel, "Antigravity")
+        XCTAssertEqual(snap.readings[.short]?.percentRemaining ?? -1, 40.0, accuracy: 0.01)
+        XCTAssertTrue(snap.readings[.short]?.isExact ?? false)
+    }
+
+    func testSnapshotReportsCLIErrorWhenCustomCLIProbeFails() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let provider = AntigravityProvider()
+        provider.customHome = tempDir
+        provider.customInstall = .installed(tempDir)
+        provider.customCLIProbe = { nil }
+
+        let snap = try provider.snapshot()
+        if case .unavailable(let reason) = snap.readings[.short] {
+            XCTAssertTrue(reason.contains("agy usage"))
+        } else {
+            XCTFail("Expected .unavailable reading when customCLIProbe returns nil")
+        }
+    }
+
+    func testWatchRootsIncludesAntigravityCLIDir() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cliDir = tempDir.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: cliDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let provider = AntigravityProvider()
+        provider.customHome = tempDir
+        provider.customInstall = .installed(cliDir)
+
+        let roots = provider.watchRoots()
+        XCTAssertTrue(roots.contains(cliDir))
+    }
 }

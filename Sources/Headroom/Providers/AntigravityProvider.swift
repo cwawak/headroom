@@ -2,18 +2,17 @@ import Foundation
 
 /// Antigravity usage provider and quota tracking.
 ///
-/// Antigravity runs a local background language server listening on a dynamic
-/// loopback HTTPS port. When running, it exposes Connect-RPC / gRPC-web endpoint
+/// Primary source: the official Antigravity CLI (`agy usage --json`), which
+/// returns server-authoritative quota groups and buckets with
+/// `remaining_fraction` and `reset_time` without scraping processes or
+/// bypassing local CSRF protection.
+///
+/// Fallback source: older Antigravity installations run a local background
+/// language server listening on a dynamic loopback HTTPS port exposing
 /// `/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`
-/// with CSRF protection (`X-Codeium-Csrf-Token`).
+/// with a `--csrf_token` CLI argument (`X-Codeium-Csrf-Token`).
 ///
-/// This endpoint returns server-authoritative percentages and reset timestamps
-/// for rolling 5-hour and weekly quota windows across model groups (such as
-/// "Gemini Models").
-///
-/// When Antigravity is active, Headroom queries this local daemon on loopback
-/// (no tokens consumed, no credentials stored, no external network calls)
-/// and watches `~/.gemini/antigravity/conversations` for activity.
+/// Headroom watches `~/.gemini/antigravity/conversations` for activity.
 final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
     let id: ProviderID = .antigravity
@@ -30,6 +29,8 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
     var customHome: URL?
     var customInstall: Install?
     var customProbe: (@Sendable () -> ([QuotaWindow: Reading], Date?)?)?
+    var customCLIProbe: (@Sendable () -> Data?)?
+    var customCLIPath: URL?
     var customNow: Date?
 
     private var home: URL {
@@ -52,8 +53,10 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
     var install: Install {
         if let customInstall { return customInstall }
         let appSupport = home.appendingPathComponent("Library/Application Support/Antigravity", isDirectory: true)
+        let cliRoot = home.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
         let candidates = [
             antigravityRoot,
+            cliRoot,
             appSupport,
             URL(fileURLWithPath: "/Applications/Antigravity.app")
         ]
@@ -61,6 +64,9 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
             if FileManager.default.fileExists(atPath: candidate.path) {
                 return .installed(candidate)
             }
+        }
+        if let agy = findAGYBinary() {
+            return .installed(agy)
         }
         return .none
     }
@@ -80,8 +86,16 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
     }
 
     func watchRoots() -> [URL] {
+        var roots: [URL] = []
         if FileManager.default.fileExists(atPath: conversationsDir.path) {
-            return [conversationsDir]
+            roots.append(conversationsDir)
+        }
+        let cliRoot = home.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        if FileManager.default.fileExists(atPath: cliRoot.path) {
+            roots.append(cliRoot)
+        }
+        if !roots.isEmpty {
+            return roots
         }
         if case .installed(let url) = install {
             return [url]
@@ -131,8 +145,8 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
         let sourceDate = newestConversationDate()
 
-        // 1. Attempt probe to running local language server
-        if let readings = probeLanguageServer() {
+        // 1. Primary source: official `agy usage --json` CLI output
+        if let readings = probeCLI() {
             let snap = Snapshot(
                 provider: id,
                 readings: readings,
@@ -145,13 +159,31 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
             return snap
         }
 
-        // 2. If daemon probe failed, check cached snapshot
+        // 2. Fallback: legacy local language server daemon (when --csrf_token is exposed)
+        if customCLIProbe == nil, let readings = probeLanguageServer() {
+            let snap = Snapshot(
+                provider: id,
+                readings: readings,
+                capturedAt: now,
+                sourceDate: sourceDate ?? now,
+                planLabel: "Antigravity",
+                rawWeighted: nil
+            )
+            lastSnapshot = snap
+            return snap
+        }
+
+        // 3. If both probes failed, check cached snapshot
+        let hasCLI = customCLIProbe != nil || findAGYBinary() != nil
+        let refreshHint = hasCLI
+            ? "agy usage failed — run 'agy usage --json' to check"
+            : "install agy CLI or launch Antigravity to refresh"
         if let cached = lastSnapshot {
             if let resets = QuotaWindow.allCases.compactMap({ cached.readings[$0]?.resetsAt }).min(),
                resets <= now {
                 return Snapshot(
                     provider: id,
-                    readings: Self.unavailable("window reset — launch Antigravity to refresh"),
+                    readings: Self.unavailable("window reset — \(refreshHint)"),
                     capturedAt: now,
                     sourceDate: nil,
                     planLabel: "Antigravity",
@@ -161,15 +193,81 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
             return cached
         }
 
-        // 3. No cache and daemon not responding
+        // 4. No cache and no responsive source
         return Snapshot(
             provider: id,
-            readings: Self.unavailable("launch Antigravity to refresh"),
+            readings: Self.unavailable(refreshHint),
             capturedAt: now,
             sourceDate: nil,
             planLabel: "Antigravity",
             rawWeighted: nil
         )
+    }
+
+    // MARK: - CLI Probing (`agy usage --json`)
+
+    private func probeCLI() -> [QuotaWindow: Reading]? {
+        if let customCLIProbe {
+            guard let data = customCLIProbe() else { return nil }
+            return Self.parseCLIUsage(data: data)
+        }
+        guard let agyURL = findAGYBinary(),
+              let data = runCLIUsage(executable: agyURL) else {
+            return nil
+        }
+        return Self.parseCLIUsage(data: data)
+    }
+
+    func findAGYBinary() -> URL? {
+        if let customCLIPath {
+            return FileManager.default.isExecutableFile(atPath: customCLIPath.path) ? customCLIPath : nil
+        }
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                candidates.append(String(dir) + "/agy")
+            }
+        }
+        candidates.append(contentsOf: [
+            home.appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy"
+        ])
+        for candidate in candidates {
+            if fm.isExecutableFile(atPath: candidate) {
+                return URL(fileURLWithPath: candidate)
+            }
+        }
+        return nil
+    }
+
+    private func runCLIUsage(executable: URL, timeout: TimeInterval = 5.0) -> Data? {
+        let p = Process()
+        p.executableURL = executable
+        p.arguments = ["usage", "--json"]
+        let outPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+
+        do {
+            try p.run()
+        } catch {
+            return nil
+        }
+
+        if done.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            _ = done.wait(timeout: .now() + 0.5)
+            return nil
+        }
+
+        guard p.terminationStatus == 0 else { return nil }
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        return data.isEmpty ? nil : data
     }
 
     // MARK: - Daemon Probing
@@ -241,15 +339,28 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
         return Self.parseQuotaSummary(data: data)
     }
 
+    static func parseCLIUsage(data: Data) -> [QuotaWindow: Reading]? {
+        guard let envelope = try? JSONDecoder().decode(CLIUsageResponse.self, from: data),
+              let groups = envelope.command?.data?.groups, !groups.isEmpty else {
+            return nil
+        }
+        return parseGroups(groups)
+    }
+
     static func parseQuotaSummary(data: Data) -> [QuotaWindow: Reading]? {
         guard let response = try? JSONDecoder().decode(QuotaSummaryResponse.self, from: data),
               let groups = response.response?.groups, !groups.isEmpty else {
             return nil
         }
+        return parseGroups(groups)
+    }
 
+    private static func parseGroups(_ groups: [QuotaGroup]) -> [QuotaWindow: Reading]? {
         // Prefer "Gemini Models", or group containing gemini, or first group with buckets
-        let group = groups.first { $0.displayName?.localizedCaseInsensitiveContains("gemini") == true && ($0.buckets?.isEmpty == false) }
-            ?? groups.first { $0.buckets?.isEmpty == false }
+        let group = groups.first { group in
+            let name = group.displayName ?? group.name ?? ""
+            return name.localizedCaseInsensitiveContains("gemini") && (group.buckets?.isEmpty == false)
+        } ?? groups.first { $0.buckets?.isEmpty == false }
         guard let buckets = group?.buckets, !buckets.isEmpty else { return nil }
 
         var readings: [QuotaWindow: Reading] = [:]
@@ -257,12 +368,12 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
         for bucket in buckets {
             let window: QuotaWindow?
             let windowStr = (bucket.window ?? "").lowercased()
-            let bucketIdStr = (bucket.bucketId ?? "").lowercased()
+            let bucketIdStr = (bucket.bucketId ?? bucket.id ?? "").lowercased()
             let displayNameStr = (bucket.displayName ?? "").lowercased()
 
-            if windowStr.contains("5h") || bucketIdStr.contains("5h") || displayNameStr.contains("five hour") {
+            if windowStr.contains("5h") || bucketIdStr.contains("5h") || displayNameStr.contains("five hour") || displayNameStr.contains("5-hour") || displayNameStr.contains("5 hour") {
                 window = .short
-            } else if windowStr.contains("week") || bucketIdStr.contains("weekly") || displayNameStr.contains("weekly") {
+            } else if windowStr.contains("week") || bucketIdStr.contains("week") || displayNameStr.contains("weekly") || displayNameStr.contains("week") {
                 window = .long
             } else {
                 window = nil
@@ -271,7 +382,9 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
             guard let targetWindow = window, let fraction = bucket.remainingFraction else { continue }
 
             let usedPercent = max(0.0, min(100.0, (1.0 - fraction) * 100.0))
-            let resetDate = bucket.resetTime.flatMap { parseISO8601($0) }
+            let rawResetDate = bucket.resetTime.flatMap { parseISO8601($0) }
+            // `agy usage --json` uses Unix epoch (1970-01-01T00:00:00Z) as a sentinel for unused/untracked buckets.
+            let resetDate = rawResetDate.flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
             readings[targetWindow] = .authoritative(percent: usedPercent, resetsAt: resetDate)
         }
 
@@ -374,21 +487,79 @@ final class AntigravityProvider: UsageProvider, @unchecked Sendable {
 
     // MARK: - Response Model
 
+    struct QuotaGroup: Decodable {
+        let name: String?
+        let displayName: String?
+        let description: String?
+        let buckets: [QuotaBucket]?
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case displayName
+            case displayNameSnake = "display_name"
+            case description
+            case buckets
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            name = try container.decodeIfPresent(String.self, forKey: .name)
+            displayName = try container.decodeIfPresent(String.self, forKey: .displayName)
+                ?? container.decodeIfPresent(String.self, forKey: .displayNameSnake)
+            description = try container.decodeIfPresent(String.self, forKey: .description)
+            buckets = try container.decodeIfPresent([QuotaBucket].self, forKey: .buckets)
+        }
+    }
+
+    struct QuotaBucket: Decodable {
+        let id: String?
+        let bucketId: String?
+        let displayName: String?
+        let window: String?
+        let remainingFraction: Double?
+        let resetTime: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case bucketId
+            case bucketIdSnake = "bucket_id"
+            case displayName
+            case displayNameSnake = "display_name"
+            case window
+            case remainingFraction
+            case remainingFractionSnake = "remaining_fraction"
+            case resetTime
+            case resetTimeSnake = "reset_time"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decodeIfPresent(String.self, forKey: .id)
+            bucketId = try container.decodeIfPresent(String.self, forKey: .bucketId)
+                ?? container.decodeIfPresent(String.self, forKey: .bucketIdSnake)
+            displayName = try container.decodeIfPresent(String.self, forKey: .displayName)
+                ?? container.decodeIfPresent(String.self, forKey: .displayNameSnake)
+            window = try container.decodeIfPresent(String.self, forKey: .window)
+            remainingFraction = try container.decodeIfPresent(Double.self, forKey: .remainingFraction)
+                ?? container.decodeIfPresent(Double.self, forKey: .remainingFractionSnake)
+            resetTime = try container.decodeIfPresent(String.self, forKey: .resetTime)
+                ?? container.decodeIfPresent(String.self, forKey: .resetTimeSnake)
+        }
+    }
+
+    struct CLIUsageResponse: Decodable {
+        struct Command: Decodable {
+            struct Payload: Decodable {
+                let groups: [QuotaGroup]?
+            }
+            let data: Payload?
+        }
+        let command: Command?
+    }
+
     struct QuotaSummaryResponse: Decodable {
         struct Body: Decodable {
-            struct Group: Decodable {
-                let displayName: String?
-                let description: String?
-                let buckets: [Bucket]?
-            }
-            struct Bucket: Decodable {
-                let bucketId: String?
-                let displayName: String?
-                let window: String?
-                let remainingFraction: Double?
-                let resetTime: String?
-            }
-            let groups: [Group]?
+            let groups: [QuotaGroup]?
         }
         let response: Body?
     }

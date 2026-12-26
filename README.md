@@ -44,7 +44,7 @@ This fork accumulates significant enhancements and architectural refinements ove
 | --- | --- | --- | --- |
 | **Codex** | `~/.codex/sessions/**/rollout-*.jsonl` | **exact** | Authoritative. The server computes `used_percent` and Codex logs it directly. |
 | **Claude** | `~/.claude/projects/**/*.jsonl` | **estimated** | Weighted token ledger divided by a calibrated capacity. |
-| **Antigravity** | Local language server daemon | **exact** | Authoritative. The local daemon exposes `RetrieveUserQuotaSummary` on loopback. |
+| **Antigravity** | `agy usage --json` (or legacy local daemon) | **exact** | Authoritative. Queries the official `agy` CLI first, with fallback to older local daemons exposing `RetrieveUserQuotaSummary`. |
 
 Everything shown in the UI represents **remaining quota**. A reading of "73% left" strictly means 73% remains before exhaustion.
 
@@ -59,7 +59,7 @@ Everything shown in the UI represents **remaining quota**. A reading of "73% lef
 
 ### Antigravity Support
 
-Antigravity runs a local background language server daemon on loopback (`127.0.0.1`) that exposes `RetrieveUserQuotaSummary`. Headroom queries this local daemon directly — requiring no external network calls, no cloud API keys, and zero token consumption — to report exact 5-hour and weekly remaining quotas with reset timers. Headroom watches `~/.gemini/antigravity/conversations` for real-time turn activity. Standalone installations without a running Antigravity daemon prompt you to launch Antigravity to refresh.
+Headroom queries the official Antigravity CLI (`agy usage --json`) as its primary source to report exact 5-hour and weekly remaining quotas with reset timers. For older Antigravity installations whose local language server daemon exposes `--csrf_token`, Headroom retains fallback probing against `RetrieveUserQuotaSummary` on loopback (`127.0.0.1`). It does **not** bypass CSRF or host-bridge protections on standalone Antigravity builds; install the `agy` CLI if your desktop installation does not expose a compatible daemon. Headroom watches `~/.gemini/antigravity/conversations` and `~/.gemini/antigravity-cli` for activity.
 
 ---
 
@@ -122,7 +122,7 @@ Headroom includes built-in command-line diagnostic tools:
 | `Sources/Headroom/Providers/CodexProvider.swift` | Reverse-tail chronological parser reading authoritative Codex rollout logs. |
 | `Sources/Headroom/Providers/ClaudeProvider.swift` | Incremental ledger aggregating token counts across Claude Code and Desktop agent transcripts. |
 | `Sources/Headroom/Providers/Calibration.swift` | Exponential and moving-average model learning Claude capacity limits. |
-| `Sources/Headroom/Providers/AntigravityProvider.swift` | Honest detection without invented numbers or unauthorized network requests. |
+| `Sources/Headroom/Providers/AntigravityProvider.swift` | Antigravity quota provider via `agy usage --json` with legacy local daemon fallback. |
 | `Sources/Headroom/Watch/FileWatcher.swift` | Centralized FSEvents stream monitoring log directories with throttled debouncing. |
 | `Sources/Headroom/Render/MenuRowView.swift` | Custom AppKit view rendering animated drain capsules and quota bars. |
 
