@@ -25,8 +25,11 @@ if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
     fi
 fi
 
-swift build -c release
-BIN_DIR=$(swift build -c release --show-bin-path)
+# Keep release downloads native on both Intel and Apple Silicon, regardless of
+# which architecture hosts the build (including the Intel CI runner pool).
+swift build -c release --arch arm64 --arch x86_64
+BIN_DIR=$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)
+/usr/bin/lipo "$BIN_DIR/Headroom" -verify_arch arm64 x86_64
 
 echo "==> icon"
 /usr/bin/xcrun --sdk macosx swiftc -O -o build/make-icon scripts/make-icon.swift
