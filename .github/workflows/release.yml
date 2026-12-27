@@ -25,7 +25,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Resolve version tag
         id: version
@@ -70,7 +70,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.create-version-tag.outputs.publish == 'true' && needs.create-version-tag.outputs.tag || github.ref }}
 
@@ -82,7 +82,7 @@ jobs:
 
       - name: Upload workflow artifact
         if: ${{ !startsWith(github.ref, 'refs/tags/v') && needs.create-version-tag.outputs.publish != 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Headroom-${{ github.sha }}
           if-no-files-found: error
@@ -91,7 +91,7 @@ jobs:
             build/Headroom.app.zip
 
       - name: Create GitHub Release and upload artifacts
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         if: startsWith(github.ref, 'refs/tags/v') || needs.create-version-tag.outputs.publish == 'true'
         with:
           tag_name: ${{ needs.create-version-tag.outputs.tag || github.ref_name }}
